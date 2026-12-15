@@ -552,15 +552,25 @@ const DEFAULT_EXPIRY = '2027-02-14'; /* built-in expiry date, used until the adm
 function getLicense() { try { const o = JSON.parse(localStorage.getItem(LIC_KEY) || 'null'); if (o && o.sig === licSig(o.expiry || '')) return o; } catch (e) {} return { expiry: DEFAULT_EXPIRY, sig: licSig(DEFAULT_EXPIRY) }; }
 function setLicense(expiry) { try { localStorage.setItem(LIC_KEY, JSON.stringify({ expiry: expiry || '', sig: licSig(expiry || '') })); } catch (e) {} }
 function applyLicense(o) { if (o && typeof o.expiry === 'string' && o.sig === licSig(o.expiry)) { setLicense(o.expiry); return true; } return false; }
-function licenseState() {
-  const L = getLicense(), exp = L ? L.expiry : '', t = todayStr(); let seen = '';
-  try { seen = localStorage.getItem(SEEN_KEY) || ''; } catch (e) {}
-  const clockBad = !!seen && (Date.parse(t) < Date.parse(seen) - 86400000);
-  if (!clockBad && (!seen || t > seen)) { try { localStorage.setItem(SEEN_KEY, t); } catch (e) {} }
-  const expired = !!exp && (t > exp || clockBad);
-  const days = exp ? Math.round((Date.parse(exp) - Date.parse(t)) / 86400000) : null;
-  return { exp, expired, days, clockBad };
+/* Last-seen date: saved (signed) every time the app opens. If the phone date is ever earlier than it, or the saved value was edited, the app locks. */
+const seenSig = d => sha256('SEEN|' + d + '|' + LIC_SALT);
+function readSeen() {
+  let raw = ''; try { raw = localStorage.getItem(SEEN_KEY) || ''; } catch (e) {}
+  if (!raw) return { d: '', tampered: false };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return { d: raw, tampered: false }; /* older version stored it plain */
+  try { const o = JSON.parse(raw); if (o && /^\d{4}-\d{2}-\d{2}$/.test(o.d) && o.sig === seenSig(o.d)) return { d: o.d, tampered: false }; } catch (e) {}
+  return { d: '', tampered: true };
 }
+function licenseState() {
+  const L = getLicense(), exp = L ? L.expiry : '', t = todayStr(), sn = readSeen();
+  const clockBad = sn.tampered || (!!sn.d && t < sn.d);
+  if (!clockBad && (!sn.d || t > sn.d)) { try { localStorage.setItem(SEEN_KEY, JSON.stringify({ d: t, sig: seenSig(t) })); } catch (e) {} }
+  const expired = clockBad || (!!exp && t > exp);
+  const days = exp ? Math.round((Date.parse(exp) - Date.parse(t)) / 86400000) : null;
+  return { exp, expired, days, clockBad, lastSeen: sn.d };
+}
+licenseState(); /* record the date as soon as the app opens */
+document.addEventListener('visibilitychange', () => { if (!document.hidden && typeof ROLE !== 'undefined' && ROLE && ROLE !== 'admin' && licenseState().expired) location.reload(); });
 
 /* ================= CLOUD SYNC (Firebase Realtime Database - works offline and online) ================= */
 /* No database is built in. Each school enters its OWN Firebase Realtime Database URL in Settings > Cloud sync. */
@@ -645,7 +655,7 @@ function initLogin() {
     if (!role) { err.textContent = 'Wrong user name or password.'; return; }
     const st = licenseState();
     if (role !== 'admin' && st.expired) {
-      err.innerHTML = st.clockBad ? 'The date/time of this phone is wrong. Please set the correct date and try again.'
+      err.innerHTML = st.clockBad ? 'The date of this phone was set back (last used ' + esc(fmtDate(st.lastSeen)) + '). The app is locked. Set the correct date and try again.'
         : 'This software expired on <b>' + esc(fmtDate(st.exp)) + '</b>.<br>Please contact the administrator for a new licence file.';
       return;
     }
@@ -738,7 +748,7 @@ SCREENS.home = {
     const T = { marks: ['Marks entry', 'Enter subject marks'], statement: ['Class result', 'Class result sheet'], cards: ['Result cards', 'Cards with student photos'], summary: ['School summary', 'Whole-school results'], students: ['Students', 'Names and photos'], classes: ['Classes &amp; subjects', 'Subjects and teachers'], awards: ['Award list', 'Printable award lists'], tests: ['Test sheets', 'Class test sheets'], datesheet: ['Date sheet', 'Exam schedule'], attendance: ['Attendance', 'Attendance sheets'], share: ['Share &amp; backup', 'Send files, keep a backup'], settings: ['Settings', 'School, grading, logos'] };
     const groups = [['Results', ['marks', 'statement', 'cards', 'summary']], ['School', ['students', 'classes', 'awards', 'tests', 'datesheet', 'attendance']], ['Manage', ['share', 'settings']]];
     let warn = '';
-    if (lic.exp) { if (lic.expired) warn = `<div class="lbox bad">${ic('shield')}<div><b>Licence expired on ${esc(fmtDate(lic.exp))}.</b> Other users cannot log in. Set a new date in Settings.</div></div>`;
+    if (lic.exp) { if (lic.clockBad) warn = `<div class="lbox bad">${ic('shield')}<div><b>Phone date was set back.</b> Other users are locked until the correct date is set.</div></div>`; else if (lic.expired) warn = `<div class="lbox bad">${ic('shield')}<div><b>Licence expired on ${esc(fmtDate(lic.exp))}.</b> Other users cannot log in. Set a new date in Settings.</div></div>`;
       else if (lic.days <= 7) warn = `<div class="lbox warn">${ic('shield')}<div><b>Licence ends in ${lic.days} day(s)</b> (${esc(fmtDate(lic.exp))}).</div></div>`; }
     const nStu = D.classes.reduce((a, c) => a + c.students.length, 0), role = isAdmin() ? 'Administrator' : (ROLE === 'supervisor' ? 'Supervisor' : 'User');
     const chip = lic.exp ? `<span class="lchip ${lic.expired ? 'bad' : lic.days <= 7 ? 'warn' : 'ok'}">${ic('shield')} ${lic.expired ? 'Licence expired ' + esc(fmtDate(lic.exp)) : 'Licence until ' + esc(fmtDate(lic.exp)) + ' (' + lic.days + ' day' + (lic.days === 1 ? '' : 's') + ' left)'}</span>` : '';
